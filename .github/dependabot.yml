@@ -10,3 +10,6 @@ updates:
         dependency-type: development
         patterns: ['*']
         update-types: ['minor', 'patch']
+    # Runtime dependencies are deliberately NOT grouped. A group swallows the
+    # individual pull requests it covers, and the runtime advisory here is
+    # the one Lab 11 wants a pull request for.
