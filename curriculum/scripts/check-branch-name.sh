@@ -4,7 +4,7 @@
 # check-branch-name.sh — fail unless the head branch of a pull request
 # follows the convention.
 #
-#   ^(feat|fix|docs|chore|hotfix|lab)/[a-z0-9-]+$
+#   ^(feat|fix|docs|chore|hotfix|lab)/[a-z0-9-]+$|^dependabot/.+
 #
 # "hotfix" and "lab" are not optional: the hotfix lab creates a hotfix/…
 # branch, and the kit's own branches are lab/NN-slug. A pattern that rejects
@@ -25,7 +25,7 @@ if [ -z "$BRANCH" ]; then
   exit 2
 fi
 
-if printf '%s' "$BRANCH" | grep -qE '^(feat|fix|docs|chore|hotfix|lab)/[a-z0-9-]+$'; then
+if printf '%s' "$BRANCH" | grep -qE '^(feat|fix|docs|chore|hotfix|lab)/[a-z0-9-]+$|^dependabot/.+'; then
   printf 'check-branch-name: %s follows the convention\n' "$BRANCH"
   exit 0
 fi
