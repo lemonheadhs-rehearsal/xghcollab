@@ -7,10 +7,10 @@ record of that is.
 
 ## The rules
 
-| Ruleset           | Target      | Requires                                                       |
-| ----------------- | ----------- | -------------------------------------------------------------- |
-| `main-protection` | `main`      | One approving review, the CI checks, a code-owner review        |
-| `hotfix-track`   | `hotfix/**` | No history rewriting                                             |
+| Ruleset           | Target      | Requires                                                 |
+| ----------------- | ----------- | -------------------------------------------------------- |
+| `main-protection` | `main`      | One approving review, the CI checks, a code-owner review |
+| `hotfix-track`    | `hotfix/**` | No history rewriting                                     |
 
 Every applicable rule aggregates and **the most restrictive wins**. A ruleset
 that targets `hotfix/**` cannot relax anything about `main`.
@@ -34,12 +34,12 @@ once the sprint work lands.
 
 ## Where the record is
 
-| Question                                    | Where to look                                        |
-| ------------------------------------------- | ---------------------------------------------------- |
-| Which pull requests touched a path?         | `curriculum/scripts/audit-trail.sh --path src/domain/` |
-| Which merges bypassed a rule, and who?      | the same script's bypass section                     |
-| Which commits reached `main`?               | the same script's commits section                    |
-| Which approval unblocked a deployment?      | the deployment's review, in the deployments section   |
+| Question                               | Where to look                                          |
+| -------------------------------------- | ------------------------------------------------------ |
+| Which pull requests touched a path?    | `curriculum/scripts/audit-trail.sh --path src/domain/` |
+| Which merges bypassed a rule, and who? | the same script's bypass section                       |
+| Which commits reached `main`?          | the same script's commits section                      |
+| Which approval unblocked a deployment? | the deployment's review, in the deployments section    |
 
 The script reads it all from the public API, so the trail can be reconstructed
 after the fact — which is the difference between "we shipped fast" and "we

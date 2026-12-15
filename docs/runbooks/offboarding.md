@@ -65,13 +65,13 @@ pending.
 
 ## What a real enterprise runs
 
-| Step                        | Why                                                                   |
-| --------------------------- | --------------------------------------------------------------------- |
-| Revoke the SSO session       | Their token stops working everywhere, not just in the repositories     |
-| Remove the IdP account      | The group membership is the source of truth, not the repository's       |
-| Remove the repository access | The teams' repository grants, in the order above                        |
-| Rotate the shared secrets   | A credential they had is a credential they still have                   |
-| Check the audit log         | What did they push, merge or download in their last week                |
+| Step                         | Why                                                                |
+| ---------------------------- | ------------------------------------------------------------------ |
+| Revoke the SSO session       | Their token stops working everywhere, not just in the repositories |
+| Remove the IdP account       | The group membership is the source of truth, not the repository's  |
+| Remove the repository access | The teams' repository grants, in the order above                   |
+| Rotate the shared secrets    | A credential they had is a credential they still have              |
+| Check the audit log          | What did they push, merge or download in their last week           |
 
 On GitHub Enterprise with EMU, deprovisioning at the identity provider does
 the first three steps automatically. Without EMU, "they still had access to
