@@ -75,6 +75,29 @@ function csvCell(value: string): string {
 Add a test that fails without the fix — a `customerId` of `=cmd|'/c calc'!A1`
 and one of `Acme, Inc.`.
 
+**And the test has to pass `pnpm typecheck`, because the pipeline you built
+in Lab 06 runs it.** The repository's `tsconfig.json` sets
+`noUncheckedIndexedAccess`, so `csv.split('\n')[1]` is `string | undefined`,
+not `string` — and the natural way to read the second line of the export does
+not compile:
+
+```ts
+const row = csv.split('\n')[1];
+const cells = row.split(','); // TS18048: 'row' is possibly 'undefined'
+```
+
+Say what you mean instead of asserting it away:
+
+```ts
+const row = csv.split('\n')[1];
+if (row === undefined) throw new Error('the export emitted no row');
+const cells = row.split(',');
+```
+
+A test that does not compile is a broken gate, not a strict one. The pipeline
+will tell you — `pnpm typecheck` before you push, so the pull request does
+not go red on a line you could have caught locally.
+
 `=`, `+`, `-` and `@` are the characters a spreadsheet evaluates as the start
 of a formula. A leading **tab** or **carriage return** is a trigger as well:
 the spreadsheet may skip the whitespace and then evaluate what follows. Guard
@@ -168,6 +191,47 @@ request that follows.
 Remove the `console.log` (or, if it must stay, add a `// nosemgrep:ignore`
 with a reason), then wire the rule into `ci.yml` and land the rule and the fix
 in the same pull request, so `main` is green when you are done.
+
+**The Semgrep step needs an `entrypoint`, because the image does not have
+one.** `semgrep/semgrep` ships with no `ENTRYPOINT` and a `CMD` of
+`["semgrep", "--help"]`. GitHub's `docker://` action passes `args` as the
+container's **command**, so `args: scan --config .semgrep` replaces that
+command with a bare `scan` — and the container dies before semgrep has
+started:
+
+```
+OCI runtime create failed: runc create failed: unable to start container
+process: error during container init: exec: "scan": executable file not
+found in $PATH
+```
+
+The image's binary is on `$PATH` under the name `semgrep`, so the entrypoint
+is **named**, not a path — `entrypoint: /semgrep` fails the same way:
+
+```yaml
+- name: Semgrep
+  uses: docker://semgrep/semgrep:1.189.0
+  with:
+    entrypoint: semgrep
+    args: scan --config .semgrep --error --quiet
+```
+
+The gitleaks and osv-scanner steps need no `entrypoint`, because those images
+do have one. An image that has no entrypoint is the unusual case, and it is
+worth knowing how to recognise it — `docker image inspect <image> --format
+'{{json .Config.Entrypoint}}'` answers `null`.
+
+`--error` is what makes a finding fail the step, and `--quiet` keeps the
+output to the findings themselves. The rule fires on the seed's `console.log`
+until you remove it, and the step reports it as blocking:
+
+```
+1 Code Finding
+src/application/exportReport.ts
+  ❯❯❱ semgrep.no-console-in-application
+     ❰❰ Blocking ❱❱
+     console.log must not be used in application code.
+```
 
 ### 6. SBOM and provenance
 

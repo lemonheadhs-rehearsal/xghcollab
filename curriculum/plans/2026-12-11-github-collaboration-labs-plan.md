@@ -544,8 +544,21 @@ probe_row rulesets                 "rulesets API (repo level)"        presence  
 probe_row branch-protection        "branch protection"                 capability ""         repo gh api "repos/${REPO_SLUG}/branches/main/protection"
 probe_row environments             "environments (repo level)"         presence   ""         repo gh api "repos/${REPO_SLUG}/environments"
 probe_row actions                  "actions enabled"                   value      "true"     repo gh api "repos/${REPO_SLUG}/actions/permissions" --jq .enabled
-probe_row secret-push-prot         "secret push protection enabled"    value      "enabled"  repo gh api "repos/${REPO_SLUG}" --jq .security_and_analysis.secret_scanning_push_protection.status
-probe_row codeql                   "code scanning enabled"             value      "enabled"  repo gh api "repos/${REPO_SLUG}" --jq .security_and_analysis.code_scanning.status
+# Two rows here measure the WRONG thing if they read the API, and the
+# platform's own answer is the reason.
+#
+# .security_and_analysis.secret_scanning_push_protection.status answers
+# "disabled" for a PUBLIC repository whose push protection is demonstrably
+# on: that field describes a toggle, and the toggle only exists for a
+# private repository with GitHub Advanced Security. So the row measures the
+# control itself, by offering the server a fabricated credential and reading
+# the answer.
+#
+# .security_and_analysis.code_scanning.status is absent altogether for a
+# public repository, even though the platform runs CodeQL on it - the
+# alerts endpoint is the one that answers.
+probe_row secret-push-prot         "secret push protection enabled"    value      "enabled"  repo bash "${SCRIPT_DIR}/check-push-protection.sh" "${REPO_SLUG}"
+probe_row codeql                   "code scanning (public repo)"       capability ""         repo gh api "repos/${REPO_SLUG}/code-scanning/alerts"
 probe_row discussions              "discussions enabled"                value      "true"     repo gh api "repos/${REPO_SLUG}" --jq .has_discussions
 probe_row code-owner-review        "required code-owner review"        capability ""         repo gh api "repos/${REPO_SLUG}/branches/main/protection/required_pull_request_reviews" --jq .require_code_owner_review
 probe_row branch-push-restrictions "branch push restrictions"           capability ""         repo gh api "repos/${REPO_SLUG}/branches/main/protection/restrictions"
@@ -1064,6 +1077,15 @@ export default {
 auditConfig:
   ignoreCves:
     - CVE-2021-44906
+
+# pnpm refuses to install a package published within the last
+# `minimumReleaseAge` minutes. The default moves between pnpm releases, and
+# when it is large enough, Dependabot cannot re-resolve the lockfile at all
+# - which means the version-update pull request Lab 11 is about never
+# appears. Pin it, and keep it short.
+minimumReleaseAge: 60
+minimumReleaseAgeExclude:
+  - prettier
 ```
 
 > A single-package repository does not need a **workspace** — there is no
@@ -2730,9 +2752,20 @@ Expected: `active` for the five pairs in the table above, and `-` for the rest.
 ### 3.1 Create the three sibling repositories
 
 ```bash
-gh repo create "${ORG_LOGIN}/platform-api" --public --add-readme
-gh repo create "${ORG_LOGIN}/shared-lib"   --public --add-readme
 gh repo create "${ORG_LOGIN}/web-app"      --public --add-readme
+gh repo create "${ORG_LOGIN}/shared-lib"   --public --add-readme
+
+# platform-api is a FORK of web-app, and it has to be: a pull request whose
+# head lives in another repository is only possible when that repository is a
+# fork of the repository the pull request targets. GitHub rejects every other
+# cross-repository pull request. Lab 10 needs that pull request, so the
+# topology needs the fork.
+gh api --method POST "repos/${ORG_LOGIN}/web-app/forks" \
+  -f organization="${ORG_LOGIN}" -f name="platform-api" --jq .full_name
+
+# A fork starts with issues switched off, and Lab 10 proposes the change in
+# an issue before opening the pull request. Turn them on.
+gh api --method PATCH "repos/${ORG_LOGIN}/platform-api" -F has_issues=true --jq .full_name
 ```
 
 Lab 10 builds a shared tax-table module in `platform-api` and consumes it from
@@ -3289,6 +3322,7 @@ git commit -m "docs: add enterprise feature mapping and toolchain reference"
 - Create: `curriculum/scripts/verify-harness.sh`
 - Create: `curriculum/scripts/audit-trail.sh`
 - Create: `curriculum/scripts/reset.sh`
+- Create: `curriculum/scripts/check-push-protection.sh`
 - Create: `curriculum/labs/verify-all.sh`
 
 **Interfaces:**
@@ -3297,6 +3331,7 @@ git commit -m "docs: add enterprise feature mapping and toolchain reference"
   - `verify-harness.sh` — exports `ok`, `bad`, `check`, `check_contains`, `finish`, and the counters `$VERIFY_PASSED` / `$VERIFY_FAILED`
   - `audit-trail.sh` — prints a table of merged pull requests, reviews, commits, deployments, workflow runs, rulesets and rule bypass candidates; `--since 90d` filters the window, `--format json` emits one JSON document, and the script exits non-zero if a section cannot be read
   - `reset.sh` — closes the `lab:*` issues, deletes the lab branches (`feat/`, `fix/`, `docs/`, `chore/`, `hotfix/`, `lab/`), deletes the `lab:*` labels, deletes the `v1.4` milestone, deletes the lab project, and removes the lab rulesets (`main-protection`, `hotfix-track`) and lab environments (`staging`, `production`) — after a confirmation, or immediately with `--yes`
+  - `check-push-protection.sh` — prints `enabled` and exits 0 when secret-scanning push protection is on for the repository it is given; it measures the control by offering the server a fabricated credential, not by reading a field that answers `disabled` for a public repository
   - `verify-all.sh` — runs every lab's `verify.sh` in order from the repository root, prints a summary, exits non-zero if any lab fails
 
 - [ ] **Step 1: Write `curriculum/scripts/verify-harness.sh`**
@@ -3310,6 +3345,48 @@ git commit -m "docs: add enterprise feature mapping and toolchain reference"
 
 VERIFY_PASSED=0
 VERIFY_FAILED=0
+
+# gh — the GitHub CLI, with one retry for a dropped connection.
+#
+# The network to api.github.com drops connections at random, and a dropped
+# call is indistinguishable from "the thing is not there" once the error
+# output is discarded: a verifier that asked whether a file exists reports a
+# missing file that is really a missing connection, and a failing assertion
+# sends the reader looking in the wrong place.
+#
+# So this wrapper distinguishes the two. An HTTP answer — including a 404,
+# which is how "it is not there" is expressed — is an answer, and is returned
+# at once. Only a transport failure, where the command never reached an HTTP
+# response, is retried. A 429 and a 5xx are retried too: both mean "not
+# now", and the answer they will give a moment later is a better one.
+#
+# Verifiers call `gh api ...` directly and through their own `api()`
+# helper, so the retry has to live on the command rather than on one helper.
+gh() {
+  local attempt out err status
+  for attempt in 1 2 3 4 5; do
+    err="$(mktemp)"
+    out="$(command gh "$@" 2>"$err")"
+    status=$?
+    if [ "$status" -eq 0 ]; then
+      rm -f "$err"
+      printf '%s\n' "$out"
+      return 0
+    fi
+    if grep -qE 'HTTP (429|5[0-9][0-9])' "$err"; then
+      : # retried below
+    elif grep -q 'HTTP' "$err"; then
+      printf '%s\n' "$out"
+      cat "$err" >&2
+      rm -f "$err"
+      return 1
+    fi
+    rm -f "$err"
+    [ "$attempt" -lt 5 ] && sleep $((attempt * 2))
+  done
+  command gh "$@"
+  return 1
+}
 
 # jq_lines <jq arguments...> — jq with CRLF line endings removed.
 #
@@ -3997,19 +4074,128 @@ printf '\n%s lab(s) failing\n' "$failed"
 [ "$failed" -eq 0 ]
 ```
 
-- [ ] **Step 5: Verify the harness and scripts parse**
+- [ ] **Step 5: Write `curriculum/scripts/check-push-protection.sh`**
+
+The script answers one question: is secret-scanning push protection actually
+on for a repository? It does not read
+`.security_and_analysis.secret_scanning_push_protection.status`, because that
+field answers "disabled" for a **public** repository whose push protection is
+demonstrably on — it describes a toggle, and the toggle only exists for a
+private repository with GitHub Advanced Security. No other read-only endpoint
+describes it either: the organization audit log is not available on a free
+plan, and the secret-scanning alerts endpoint answers 404 with "Secret
+scanning is disabled on this repository" while push protection is still
+blocking the push.
+
+So the script measures the control itself. It offers the server a fabricated
+credential — "sk_live_" and thirty-two random characters, which is the shape
+GitHub recognises as a Stripe live key — and reads the answer. It offers it as
+a **blob** rather than as a push, because the blob endpoint is where the
+server decides: push protection rejects the content, so nothing is written to
+the repository and nothing has to be cleaned up afterwards.
+
+```bash
+#!/usr/bin/env bash
+# 🧪 Training artifact — part of the xghcollab curriculum, not part of the orders-api product.
+#
+# check-push-protection.sh — is secret-scanning push protection actually on?
+#
+#   Usage: bash check-push-protection.sh <repo-slug>
+#
+#   Prints "enabled" and exits 0 when push protection is on.
+#   Prints the reason and exits 1 otherwise.
+#   Exits 2 when the probe could not be run at all.
+#
+# Why this does not read the API
+#
+#   GET /repos/{owner}/{repo} answers
+#   .security_and_analysis.secret_scanning_push_protection.status = "disabled"
+#   for a PUBLIC repository whose push protection is demonstrably on. That
+#   field describes a toggle, and the toggle only exists for a private
+#   repository with GitHub Advanced Security. A public repository is
+#   protected on every push and has no toggle to report, so the field
+#   answers "disabled" while the policy is working.
+#
+#   No other read-only endpoint describes it either. The organization audit
+#   log is not available on a free plan. The secret-scanning alerts endpoint
+#   answers 404 with "Secret scanning is disabled on this repository" — again
+#   because there is no toggle, not because the policy is off.
+#
+#   So the probe measures the control itself. It offers the server a
+#   fabricated credential — "sk_live_" and thirty-two random characters, which
+#   is the shape GitHub recognises as a Stripe live key — and reads the
+#   answer.
+#
+#   It offers it as a BLOB rather than as a push, because the blob endpoint
+#   is where the server decides: push protection rejects the CONTENT, so
+#   nothing is written to the repository and nothing has to be cleaned up
+#   afterwards. A rejected blob is the evidence that the policy is on. If the
+#   policy is off the blob is created — it is unreferenced, it carries no
+#   real credential, and GitHub collects it.
+#
+#   The credential is fabricated per run. It is a key to nothing.
+
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The shared harness's `gh` retries a dropped connection and, crucially, keeps
+# stderr: the answer to "is this a secret?" arrives there, and a helper that
+# discards stderr turns a 422 into an empty string.
+# shellcheck source=./verify-harness.sh
+source "${SCRIPT_DIR}/verify-harness.sh" 2>/dev/null || true
+
+REPO="${1:-}"
+if [ -z "$REPO" ]; then
+  echo "check-push-protection: usage: bash check-push-protection.sh <repo-slug>" >&2
+  exit 2
+fi
+
+# Thirty-two random characters, hex-encoded so the value is unambiguous.
+random_key="$(od -An -tx1 -N48 /dev/urandom 2>/dev/null | tr -d ' \r\n' | cut -c1-32)"
+if [ -z "$random_key" ]; then
+  echo "check-push-protection: the probe credential could not be generated" >&2
+  exit 2
+fi
+
+# base64, without the line breaks: Git Bash's base64 wraps at 76 columns.
+content="$(printf 'const CREDENTIAL = "sk_live_%s";\n' "$random_key" | base64 | tr -d '\r\n')"
+if [ -z "$content" ]; then
+  echo "check-push-protection: the probe credential could not be encoded" >&2
+  exit 2
+fi
+
+out="$(gh api --method POST "repos/${REPO}/git/blobs" \
+        -f content="$content" -f encoding=base64 2>&1)"
+status=$?
+
+if [ "$status" -eq 0 ]; then
+  echo "the server ACCEPTED a fabricated credential - push protection is not on"
+  exit 1
+fi
+
+if printf '%s' "$out" | grep -qiE 'secret detected|rule violations'; then
+  echo "enabled"
+  exit 0
+fi
+
+echo "the probe was not answered: $(printf '%s' "$out" | tr '\r\n' '  ' | cut -c1-200)"
+exit 1
+```
+
+- [ ] **Step 6: Verify the harness and scripts parse**
 
 Run:
 ```bash
 bash -n curriculum/scripts/verify-harness.sh && \
 bash -n curriculum/scripts/audit-trail.sh && \
 bash -n curriculum/scripts/reset.sh && \
+bash -n curriculum/scripts/check-push-protection.sh && \
 bash -n curriculum/labs/verify-all.sh && \
 echo "all scripts parse"
 ```
 Expected: `all scripts parse`
 
-- [ ] **Step 6: Commit**
+- [ ] **Step 7: Commit**
 
 ```bash
 git add curriculum/scripts curriculum/labs/verify-all.sh
@@ -5402,7 +5588,13 @@ Tasks:
    - a **commitlint** step — Lab 01 tells the learner the message "will be
      enforced twice … by commitlint in CI from Lab 06", so CI has to run it.
      Check the commits in the **push's range** — `--from` the previous commit,
-     `--to` the new one — not the whole branch.
+     `--to` the new one — not the whole branch. On a pull request the range
+     is the pull request's own commits, and the base of that range is the
+     **merge base** with the base branch —
+     `--from "$(git merge-base origin/main HEAD)"`. `github.event.pull_request.base.sha` is not it: it
+     is the base commit recorded when the pull request was last synchronized,
+     it does not follow the base branch, and a range that reaches further
+     back lints commits nobody touched.
    Give the jobs stable names — the merge gate refers to them by name.
 2. **Break it on purpose.** Add a failing test, and a flaky test (one that
    depends on `Math.random()` or on timing). Open a PR. Watch the checks go red.
@@ -5635,15 +5827,30 @@ Tasks:
    [submitted, dismissed]`), the gate job has to run on that event
    (`if: github.event_name != 'push'`), the branch-name job has to take the
    branch name from the payload rather than from `github.head_ref` — which is
-   empty on a review event — and the pipeline runs again too, so that every
-   check the merge gate names is reported again.
+   empty on a review event — under a name of its own,
+   `PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}`, because `GITHUB_*`
+   belongs to GitHub: `GITHUB_HEAD_REF` is one of its own variables, empty
+   for a review event, and a step cannot replace one of them. The pipeline
+   runs again too, so that every check the merge gate names is reported
+   again.
 5. **Also enforce a branch naming convention**, with the same technique: a job
    that checks the head branch name matches
-   `^(feat|fix|docs|chore|hotfix|lab)/[a-z0-9-]+$`. The `hotfix` and `lab`
+   `^(feat|fix|docs|chore|hotfix|lab)/[a-z0-9-]+$|^dependabot/.+`. The `hotfix` and `lab`
    prefixes are not optional: Lab 09 creates a `hotfix/…` branch, and the
    kit's own branches are `lab/NN-slug`. A regex that rejects them fails the
    kit's own pull requests — and if this job is a required status check, the
-   hotfix pull request cannot merge even with a bypass.
+   hotfix pull request cannot merge even with a bypass. `dependabot/…` has to
+   be allowed too, and it is a different shape: a Dependabot branch is
+   `dependabot/npm_and_yarn/minimist-1.2.8` — two segments, an underscore in
+   the first and a dot in the second — and Lab 11 merges one. **And the job
+   has to be scoped to the branches the convention is about.** The convention
+   is about branches that carry work; a pull request whose head is the default
+   branch is a synchronisation, not a change — Lab 09 opens one to bring a
+   hotfix back into a sprint branch — so the job does not run on it:
+   `if: github.event_name != 'push' && github.event.pull_request.head.ref != github.event.repository.default_branch`.
+   There is no hole in that: a pull request whose head is the default branch
+   can only exist if the change is already on the default branch, so there is
+   nothing in it for the convention to police.
 6. **Produce the artifact.** Write `docs/runbooks/code-ownership.md`: the map,
    who to ask, how to request an exception, and why the "not the author" rule
    exists. End with `<!-- produced-by: Lab 07 — ownership-codeowners -->`.
@@ -5703,18 +5910,40 @@ else
   bad ".github/CODEOWNERS exists on main" "the file" "(not found)"
 fi
 
-# 2. A PR touching src/domain/ requested a team-core reviewer
+# 2. A PR touching src/domain/ asked team-core to review it
+#
+# Two moments of the same fact, because the platform keeps only one of them
+# for long. While the request is outstanding the pull request names the team
+# it asked. Once a member of that team approves, GitHub withdraws the
+# request, and what survives is the approval itself - and only a member of
+# the owning team can supply one, because the code-owner rule is not
+# satisfied by anyone else.
+#
+# Checking only the first moment is a check that can never pass: the request
+# is withdrawn by the very approval the lab is about.
+members="$(api "orgs/${ORG}/teams/${TEAM_CORE}/members" --jq '.[].login' | tr -d '\r' | tr '\n' ' ')"
 found=0
 for pr in $(api "repos/${REPO_SLUG}/pulls?state=all&per_page=50" | jq_lines -r '.[].number'); do
-  files="$(api "repos/${REPO_SLUG}/pulls/${pr}/files" | jq -r '.[].filename')"
+  files="$(api "repos/${REPO_SLUG}/pulls/${pr}/files" | jq_lines -r '.[].filename')"
   case "$files" in
     *src/domain/*)
-      teams="$(api "repos/${REPO_SLUG}/pulls/${pr}/requested_reviewers" --jq '.teams[]?.slug' 2>/dev/null)"
-      if printf '%s' "$teams" | grep -q "$TEAM_CORE"; then
-        ok "PR #${pr} touching src/domain/ requested ${TEAM_CORE}"
-        found=1
-        break
-      fi
+      teams="$(api "repos/${REPO_SLUG}/pulls/${pr}/requested_reviewers" --jq '.teams[]?.slug' | tr -d '\r' | tr '\n' ' ')"
+      case "$teams" in
+        *"$TEAM_CORE"*)
+          ok "PR #${pr} touching src/domain/ requested ${TEAM_CORE}"
+          found=1
+          break
+          ;;
+      esac
+      approvers="$(api "repos/${REPO_SLUG}/pulls/${pr}/reviews" --jq '.[] | select(.state == "APPROVED") | .user.login' | tr -d '\r' | tr '\n' ' ')"
+      for approver in $approvers; do
+        if printf '%s\n' $members | grep -qx "$approver"; then
+          ok "PR #${pr} touching src/domain/ was reviewed by a ${TEAM_CORE} member"
+          found=1
+          break
+        fi
+      done
+      [ "$found" -eq 1 ] && break
       ;;
   esac
 done
@@ -6024,7 +6253,11 @@ Tasks:
    Explain why cherry-picking during an active sprint causes conflicts, and
    what the ordering rule is. If there is no sprint branch yet, create one off
    `main` first and name it the way your team names sprint branches —
-   `feat/…`, as Lab 01 did.
+   `feat/…`, as Lab 01 did. This PR is a **synchronisation, not a change**: its
+   head is the default branch, and Lab 07's branch-name job does not run on
+   it — the convention is about branches that carry work. If the job is red
+   here, it is judging the wrong population, and the fix is to scope it, not
+   to rename anything.
 5. **Produce the artifacts.** Write `docs/runbooks/hotfix.md` and
    `docs/runbooks/rollback.md`. The hotfix runbook must answer: who may
    authorise a bypass, how is that authorisation recorded, and what is the
@@ -6183,10 +6416,21 @@ Tasks:
    > repository, and pushing its working copy would publish the entire
    > `orders-api` tree into `platform-api`.
    # gh's `--head owner:branch` form is documented as unsupported when the
-   # owner is an organization (cli/cli#10093), and platform-api is a sibling
-   # repository rather than a fork of web-app, so that form cannot express
+   # owner is an organization (cli/cli#10093), so that form cannot express
    # this head at all. Resolve both repositories by ID and use the mutation,
    # which takes a repository ID and is unambiguous.
+   #
+   # The base repository's field is `repositoryId`; the other one is
+   # `headRepositoryId`. There is no `baseRepositoryId`: the API answers
+   # "InputObject 'CreatePullRequestInput' doesn't accept argument
+   # 'baseRepositoryId'".
+   #
+   # And the head repository has to be a FORK of the base repository. GitHub
+   # rejects a cross-repository pull request from a repository that is not a
+   # fork of the target: the REST API answers `field head, code invalid`,
+   # and the mutation answers "Something went wrong while executing your
+   # query". setup.md section 3.1 creates `platform-api` as a fork of
+   # `web-app` for exactly this reason.
    web_owner="${REPO_WEB_APP%%/*}"; web_name="${REPO_WEB_APP##*/}"
    api_owner="${REPO_API%%/*}";     api_name="${REPO_API##*/}"
    base_id="$(gh api graphql -f query='query($o:String!,$n:String!){repository(owner:$o,name:$n){id}}' \
@@ -6194,18 +6438,18 @@ Tasks:
    head_id="$(gh api graphql -f query='query($o:String!,$n:String!){repository(owner:$o,name:$n){id}}' \
      -f o="$api_owner" -f n="$api_name" --jq '.data.repository.id')"
    gh api graphql -f query='
-     mutation($base:ID!,$head:ID!,$title:String!){
-       createPullRequest(input:{baseRepositoryId:$base,headRepositoryId:$head,
+     mutation($repositoryId:ID!,$headRepositoryId:ID!,$title:String!){
+       createPullRequest(input:{repositoryId:$repositoryId,headRepositoryId:$headRepositoryId,
                                  baseRefName:"main",headRefName:"feat/42-export-report",title:$title}){
          pullRequest{ url } } }' \
-     -f base="$base_id" -f head="$head_id" \
+     -f repositoryId="$base_id" -f headRepositoryId="$head_id" \
      -f title="[Lab 10] Share the tax table across repositories"
    ```
    Get the `team-core` reviewer to approve.
 4. **Publish for real consumption.** Rather than copy-paste, publish the shared
    code so the consumer installs it.
-   **This lab requires Option A** — publish `shared-lib` to GitHub Packages
-   (npm) and consume it from `web-app` with a version range. (Option B, a
+   **This lab requires Option A** — publish the shared package to GitHub
+   Packages (npm) and consume it from `web-app` with a version range. (Option B, a
    pnpm workspace across both repositories, and Option C, a git submodule,
    are real InnerSource patterns and worth a paragraph in the runbook — but
    the verifier checks for a published package, so publish the package.)
@@ -6402,6 +6646,24 @@ Tasks:
    ```
    Add a test that fails without the fix — a `customerId` of
    `=cmd|'/c calc'!A1` and one of `Acme, Inc.`.
+   **And the test has to pass `pnpm typecheck`, because the pipeline you
+   built in Lab 06 runs it.** The repository's `tsconfig.json` sets
+   `noUncheckedIndexedAccess`, so `csv.split('\n')[1]` is `string | undefined`,
+   not `string` — and the natural way to read the second line of the export
+   does not compile:
+   ```ts
+   const row = csv.split('\n')[1];
+   const cells = row.split(','); // TS18048: 'row' is possibly 'undefined'
+   ```
+   Say what you mean instead of asserting it away:
+   ```ts
+   const row = csv.split('\n')[1];
+   if (row === undefined) throw new Error('the export emitted no row');
+   const cells = row.split(',');
+   ```
+   A test that does not compile is a broken gate, not a strict one. Run
+   `pnpm typecheck` before you push, so the pull request does not go red on a
+   line you could have caught locally.
    `=`, `+`, `-` and `@` are the characters a spreadsheet evaluates as the
    start of a formula. A leading **tab** or **carriage return** is a trigger
    as well: the spreadsheet may skip the whitespace and then evaluate what
@@ -6469,6 +6731,25 @@ Tasks:
    it must stay, add a `// nosemgrep:ignore` with a reason), then wire the
    rule into `ci.yml` and land the rule and the fix in the same pull
    request, so `main` is green when you are done.
+
+   **The Semgrep step needs an `entrypoint`, because the image does not have
+   one.** `semgrep/semgrep` ships with no `ENTRYPOINT` and a `CMD` of
+   `["semgrep", "--help"]`. GitHub's `docker://` action passes `args` as the
+   container's **command**, so `args: scan --config .semgrep` replaces that
+   command with a bare `scan`, and the container dies before semgrep starts:
+   `OCI runtime create failed: ... exec: "scan": executable file not found in
+   $PATH`. The image's binary is on `$PATH` under the name `semgrep`, so the
+   entrypoint is **named**, not a path:
+   ```yaml
+   - name: Semgrep
+     uses: docker://semgrep/semgrep:1.189.0
+     with:
+       entrypoint: semgrep
+       args: scan --config .semgrep --error --quiet
+   ```
+   The gitleaks and osv-scanner steps need no `entrypoint`, because those
+   images do have one. `docker image inspect <image> --format '{{json
+   .Config.Entrypoint}}'` answers `null` for the ones that do not.
 6. **SBOM and provenance.** Generate an SBOM with `syft` and attach it to the
    release:
    ```bash
@@ -6503,9 +6784,9 @@ protection on private repositories, immutable releases and artifact attestations
 
 - [ ] **Step 2: Write `hints.md`**
 
-1. "Secret scanning push protection is already enabled on this repository —
-   `gh api repos/$REPO_SLUG --jq .security_and_analysis`. You do not have to
-   turn anything on for the push to be blocked."
+1. "Secret scanning push protection is already enabled on this repository — a
+   public repository is protected on every push, and there is no setting to
+   turn on. You do not have to turn anything on for the push to be blocked."
 2. "CodeQL findings appear under **Security → Code scanning** on the repository,
    and in the PR's Checks tab once the analysis completes."
 3. "Semgrep's rule id must be unique and the file must be under a directory
@@ -6523,8 +6804,22 @@ source "${SCRIPT_DIR}/../../scripts/env.sh" || exit 1
 
 api() { gh api "$@" 2>/dev/null; }
 
-# 1. Push protection is on
-push_prot="$(api "repos/${REPO_SLUG}" --jq '.security_and_analysis.secret_scanning_push_protection.status')"
+# 1. Push protection is on.
+#
+#    The API field .security_and_analysis.secret_scanning_push_protection.status
+#    answers "disabled" for a PUBLIC repository whose push protection is
+#    demonstrably on, so reading it measures the wrong thing — and no other
+#    read-only endpoint describes it either: the organization audit log is not
+#    available on a free plan, and the secret-scanning alerts endpoint answers
+#    404 with "Secret scanning is disabled on this repository" while push
+#    protection is still blocking the push.
+#
+#    So the check measures the control itself, the way the lab asks the
+#    learner to: it offers the server a fabricated credential and reads the
+#    answer. The check-push-protection.sh script does it, and it offers the
+#    credential as a blob rather than as a push, so the server rejects the
+#    content and nothing is written to the repository.
+push_prot="$(bash "${SCRIPT_DIR}/../../scripts/check-push-protection.sh" "${REPO_SLUG}" 2>&1)"
 check "secret-scanning push protection is enabled" "enabled" "$push_prot"
 
 # 2. The CodeQL workflow exists on main. There is no security.yml: the

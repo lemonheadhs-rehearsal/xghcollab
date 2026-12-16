@@ -183,14 +183,26 @@ _independence of review_.
 > if: github.event_name != 'push'
 > ```
 >
-> One detail follows from it. The job that checks the branch name cannot read
+> One detail follows from it. The job that checks the branch name cannot use
 > `github.head_ref` on a `pull_request_review` event — that context is only
-> filled for `pull_request` — so it takes the name from the payload instead:
+> filled for `pull_request` — and it cannot use `GITHUB_HEAD_REF` either,
+> because that name belongs to **GitHub**: it is one of GitHub's own
+> environment variables, it is empty for a review event, and a step cannot
+> replace one of them. So the job passes the branch name under a name of its
+> own, and the script reads that:
 >
 > ```yaml
 > env:
->   GITHUB_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+>   PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
 > ```
+>
+> ```bash
+> BRANCH="${PR_HEAD_REF:-}"
+> ```
+>
+> A job that read `GITHUB_HEAD_REF` passes on a `pull_request` event, because
+> GitHub fills it there — and fails on a `pull_request_review` event, for
+> reasons that have nothing to do with the branch name.
 >
 > The pipeline runs again as well. That is wasteful, and a real project would
 > give the gate a workflow of its own so the expensive part is not repeated
@@ -203,13 +215,40 @@ _independence of review_.
 With the same technique: a job that checks the head branch name matches
 
 ```
-^(feat|fix|docs|chore|hotfix|lab)/[a-z0-9-]+$
+^(feat|fix|docs|chore|hotfix|lab)/[a-z0-9-]+$|^dependabot/.+
 ```
 
 The `hotfix` and `lab` prefixes are not optional: Lab 09 creates a `hotfix/…`
 branch, and the kit's own branches are `lab/NN-slug`. A regex that rejects them
 fails the kit's own pull requests — and if this job is a required status check,
 the hotfix pull request cannot merge even with a bypass.
+
+**`dependabot/…` has to be allowed too, and it is a different shape.** A
+Dependabot branch is named `dependabot/npm_and_yarn/minimist-1.2.8`: two
+segments, an underscore in the first and a dot in the second. A pattern that
+covers only your own branches rejects every version-update pull request, and
+Lab 11 merges one.
+
+**And the job has to be scoped to the branches the convention is about.** The
+convention is about branches that carry **work**. A pull request whose head is
+the repository's default branch is not a change: it is a synchronisation, and
+Lab 09 opens one to bring a hotfix back into a sprint branch. `main` is not a
+name anybody chose for that pull request, so the convention has nothing to say
+about it.
+
+So the job does not run on it:
+
+```yaml
+if: github.event_name != 'push' && github.event.pull_request.head.ref != github.event.repository.default_branch
+```
+
+There is no hole in that. A pull request whose head is the default branch can
+only exist if the change is _already on_ the default branch, so there is
+nothing in it for the convention to police.
+
+A gate that applies its rule to every pull request rather than to the ones it
+is about fails the platform's own legitimate operations — the same defect as a
+pattern that rejects `hotfix/…`, and it fails on the lab that comes later.
 
 ### 6. Produce the artifact
 

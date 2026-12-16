@@ -2,13 +2,21 @@ import type { Order } from '../domain/order.js';
 
 const COLUMNS = 'order_id,customer_id,region,placed_at,sku,quantity,unit_price_cents';
 
+// A spreadsheet treats a cell that starts with =, + or @ as a formula, and a
+// leading tab or carriage return is a trigger as well: the spreadsheet may
+// skip the whitespace and then evaluate what follows. All six are guarded.
+const RISKY_PREFIX = /^[=+\-@\t\r]/;
+
+// One cell, made safe to put in a spreadsheet. A value that starts with a
+// formula character is prefixed with an apostrophe, which the spreadsheet
+// reads as "this is text". A value that contains a comma, a quote or a
+// newline is quoted, with its quotes doubled.
+function csvCell(value: string): string {
+  const safe = RISKY_PREFIX.test(value) ? `'${value}` : value;
+  return /[",\n]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+}
+
 export function toCsv(orders: Order[]): string {
-  // Deliberate. A naive export announces itself on the console. ESLint's
-  // no-console rule is silenced with the disable comment below - and semgrep
-  // does not honour eslint disable comments, so the scanner still finds it.
-  // That is the lesson Lab 11 is built on.
-  // eslint-disable-next-line no-console
-  console.log(`exporting ${orders.length} order(s)`);
   const rows: string[] = [];
   for (const order of orders) {
     for (const line of order.lines) {
@@ -21,7 +29,9 @@ export function toCsv(orders: Order[]): string {
           line.sku,
           String(line.quantity),
           String(line.unitPriceCents),
-        ].join(','),
+        ]
+          .map((value) => csvCell(String(value)))
+          .join(','),
       );
     }
   }
