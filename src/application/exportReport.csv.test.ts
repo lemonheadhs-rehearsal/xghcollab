@@ -20,6 +20,7 @@ describe('CSV injection', () => {
     for (const prefix of RISKY_PREFIXES) {
       const csv = toCsv([order(`${prefix}cmd|'/c calc'!A1`)]);
       const row = csv.split('\n')[1];
+      if (row === undefined) throw new Error('the export emitted no row');
       const cells = row.split(',');
       expect(cells).toHaveLength(7);
       for (const cell of cells) {
@@ -31,11 +32,14 @@ describe('CSV injection', () => {
   it('keeps a comma-bearing cell in one column', () => {
     const csv = toCsv([order('Acme, Inc.')]);
     const row = csv.split('\n')[1];
+    if (row === undefined) throw new Error('the export emitted no row');
     expect(row).toContain('"Acme, Inc."');
   });
 
   it('protects the copy of the exporter as well', () => {
     const csv = exportOrderCsv([order('=cmd')]);
-    expect(csv.split('\n')[1]).not.toMatch(/^[=+\-@\t\r]/);
+    const row = csv.split('\n')[1];
+    if (row === undefined) throw new Error('the export emitted no row');
+    expect(row).not.toMatch(/^[=+\-@\t\r]/);
   });
 });
